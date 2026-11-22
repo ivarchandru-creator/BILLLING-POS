@@ -635,14 +635,18 @@ export async function pullDataFromSupabase(): Promise<{
 }
 
 // Real-time Single Record Sync helpers (background, silent fallback)
-export async function syncSingleInvoiceToSupabase(inv: Invoice): Promise<void> {
+export async function syncSingleInvoiceToSupabase(inv: Invoice): Promise<{ success: boolean; error?: string }> {
   const config = getSupabaseConfig();
-  if (!config.isConfigured || !config.autoSync) return;
+  if (!config.isConfigured) {
+    return { success: false, error: 'Supabase database is not configured.' };
+  }
   const client = getSupabaseClient();
-  if (!client) return;
+  if (!client) {
+    return { success: false, error: 'Failed to initialize Supabase client.' };
+  }
 
   try {
-    await client.from('invoices').upsert({
+    const { error } = await client.from('invoices').upsert({
       invoice_id: inv.invoiceId,
       invoice_number: inv.invoiceNumber,
       date_time: inv.dateTime,
@@ -672,8 +676,15 @@ export async function syncSingleInvoiceToSupabase(inv: Invoice): Promise<void> {
       template_type: inv.templateType || 'a4',
       notes: inv.notes || null,
     });
-  } catch (err) {
-    console.warn('Real-time Supabase invoice sync error:', err);
+
+    if (error) {
+      console.error('Supabase invoice sync database error:', error.message);
+      return { success: false, error: error.message };
+    }
+    return { success: true };
+  } catch (err: any) {
+    console.warn('Real-time Supabase invoice sync exception:', err);
+    return { success: false, error: err?.message || 'Database connection error' };
   }
 }
 

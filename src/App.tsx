@@ -148,12 +148,19 @@ export default function App() {
   const lowStockCount = products.filter((p) => p.stockQty <= p.minimumStock).length;
 
   // Save new or updated invoice
-  const handleSaveInvoice = (newInvoice: Invoice) => {
+  const handleSaveInvoice = async (newInvoice: Invoice) => {
+    // 1. Mandatory save to Supabase database first
+    const syncRes = await syncSingleInvoiceToSupabase(newInvoice);
+    if (!syncRes.success) {
+      alert(`Cannot be saved! Failed to save sale to Supabase database: ${syncRes.error}`);
+      return;
+    }
+
     const existingIndex = invoices.findIndex((inv) => inv.invoiceId === newInvoice.invoiceId);
     const isUpdate = existingIndex >= 0;
     const oldInvoice = isUpdate ? invoices[existingIndex] : null;
 
-    // 1. Update invoices list
+    // 2. Update invoices list
     const updatedInvoices = isUpdate
       ? invoices.map((inv, idx) => (idx === existingIndex ? newInvoice : inv))
       : [newInvoice, ...invoices];
