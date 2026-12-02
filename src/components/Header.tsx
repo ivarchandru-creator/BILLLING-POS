@@ -1,14 +1,17 @@
 import React from 'react';
 import { ActiveTab, ShopSettings } from '../types';
+import { SyncStatusBadge } from './SyncStatusBadge';
 
 interface HeaderProps {
   activeTab: ActiveTab;
   settings?: ShopSettings;
+  onRetrySync?: () => void | Promise<void>;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   activeTab,
   settings,
+  onRetrySync,
 }) => {
   // Title mapping matching the screenshot tabs
   const getTabTitle = (tab: ActiveTab): string => {
@@ -51,6 +54,8 @@ export const Header: React.FC<HeaderProps> = ({
             {settings.shopName}
           </span>
         )}
+
+        <SyncStatusBadge onRetrySync={onRetrySync} />
 
         <span className="text-xs font-semibold px-2.5 py-1 rounded-full bg-orange-50 text-orange-700 border border-orange-200/60">
           POS Active

@@ -1,5 +1,14 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
-import { Product, Invoice, Customer, Supplier, StockTransaction, ShopSettings } from '../types';
+import {
+  Product,
+  Invoice,
+  Customer,
+  Supplier,
+  SupplierTransaction,
+  StockTransaction,
+  ShopSettings,
+} from '../types';
+import { setSyncStatus } from './syncStatus';
 
 export interface SupabaseConfig {
   url: string;
@@ -11,7 +20,15 @@ export interface SupabaseConfig {
 
 const STORAGE_KEY_SUPABASE = 'srisenthur_supabase_config_v1';
 
-// Read config from localStorage or Vite environment variables
+function formatNowTime(): string {
+  return new Date().toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+// Read config from Vite environment variables or localStorage
 export function getSupabaseConfig(): SupabaseConfig {
   // 1. Check environment variables first (production environment setup)
   const metaEnv = (import.meta as any).env || {};
@@ -48,12 +65,12 @@ export function getSupabaseConfig(): SupabaseConfig {
     // fallback
   }
 
-  // 3. Default user-provided Supabase project credentials
+  // 3. Not configured
   return {
-    url: 'https://xlvairghpkaqrpuwdaqx.supabase.co',
-    anonKey: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InhsdmFpcmdocGthcXJwdXdkYXF4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTA1MTMyODcsImV4cCI6MjEwNjA4OTI4N30.X2mnnSzXzPQZuJtVltU2PIm61MKLA216rF_bupC46X4',
-    autoSync: true,
-    isConfigured: true,
+    url: '',
+    anonKey: '',
+    autoSync: false,
+    isConfigured: false,
   };
 }
 
@@ -92,7 +109,7 @@ let cachedClient: SupabaseClient | null = null;
 
 export function getSupabaseClient(): SupabaseClient | null {
   const config = getSupabaseConfig();
-  if (!config.isConfigured) return null;
+  if (!config.isConfigured || !config.url || !config.anonKey) return null;
 
   if (cachedClient) return cachedClient;
 
@@ -271,7 +288,21 @@ CREATE TABLE IF NOT EXISTS public.stock_transactions (
   created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );
 
--- 6. SHOP SETTINGS TABLE (Single row configuration)
+-- 6. SUPPLIER TRANSACTIONS TABLE
+CREATE TABLE IF NOT EXISTS public.supplier_transactions (
+  id TEXT PRIMARY KEY,
+  supplier_id TEXT NOT NULL,
+  date TEXT NOT NULL,
+  type TEXT NOT NULL,
+  amount NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+  payment_mode TEXT,
+  reference_no TEXT,
+  notes TEXT,
+  balance_after NUMERIC(12,2) NOT NULL DEFAULT 0.00,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
+);
+
+-- 7. SHOP SETTINGS TABLE (Single row configuration)
 CREATE TABLE IF NOT EXISTS public.shop_settings (
   id TEXT PRIMARY KEY DEFAULT 'current',
   settings JSONB NOT NULL,
@@ -284,6 +315,7 @@ ALTER TABLE public.invoices ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.customers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.suppliers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stock_transactions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.supplier_transactions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.shop_settings ENABLE ROW LEVEL SECURITY;
 
 -- Allow anon read/write policies for POS application
@@ -302,29 +334,54 @@ CREATE POLICY "Public access for suppliers" ON public.suppliers FOR ALL USING (t
 DROP POLICY IF EXISTS "Public access for stock_transactions" ON public.stock_transactions;
 CREATE POLICY "Public access for stock_transactions" ON public.stock_transactions FOR ALL USING (true) WITH CHECK (true);
 
+DROP POLICY IF EXISTS "Public access for supplier_transactions" ON public.supplier_transactions;
+CREATE POLICY "Public access for supplier_transactions" ON public.supplier_transactions FOR ALL USING (true) WITH CHECK (true);
+
 DROP POLICY IF EXISTS "Public access for shop_settings" ON public.shop_settings;
 CREATE POLICY "Public access for shop_settings" ON public.shop_settings FOR ALL USING (true) WITH CHECK (true);
 `;
 
-// Helper: Push all local store data into Supabase
+// Helper: Push all local store data into Supabase (each table synced independently)
 export async function pushAllLocalDataToSupabase(data: {
   products: Product[];
   invoices: Invoice[];
   customers: Customer[];
   suppliers: Supplier[];
   stockTransactions: StockTransaction[];
-  settings: ShopSettings;
-}): Promise<{ success: boolean; count: number; error?: string }> {
-  const client = getSupabaseClient();
-  if (!client) {
-    return { success: false, count: 0, error: 'Supabase is not configured or client initialization failed.' };
+  supplierTransactions?: SupplierTransaction[];
+  settings?: ShopSettings;
+}): Promise<{ success: boolean; count: number; errors: Record<string, string>; error?: string }> {
+  const config = getSupabaseConfig();
+  if (!config.isConfigured) {
+    const msg = 'Supabase is not configured.';
+    setSyncStatus({ state: 'not_configured', message: msg });
+    return { success: false, count: 0, errors: { config: msg }, error: msg };
   }
 
-  try {
-    let syncedCount = 0;
+  const client = getSupabaseClient();
+  if (!client) {
+    const msg = 'Failed to initialize Supabase client.';
+    setSyncStatus({ state: 'error', message: msg });
+    return { success: false, count: 0, errors: { client: msg }, error: msg };
+  }
 
-    // 1. Products
-    if (data.products.length > 0) {
+  setSyncStatus({ state: 'syncing', message: undefined });
+
+  let syncedCount = 0;
+  const errors: Record<string, string> = {};
+  const upsertInBatches = async (table: string, rows: any[], onConflict: string) => {
+    const batchSize = 100;
+    for (let i = 0; i < rows.length; i += batchSize) {
+      const batch = rows.slice(i, i + batchSize);
+      const { error } = await client.from(table).upsert(batch, { onConflict });
+      if (error) return error;
+    }
+    return null;
+  };
+
+  // 1. Products
+  if (data.products.length > 0) {
+    try {
       const formattedProducts = data.products.map((p) => ({
         product_id: p.productId,
         name: p.name,
@@ -342,15 +399,20 @@ export async function pushAllLocalDataToSupabase(data: {
         active_status: p.activeStatus !== false,
       }));
 
-      const { error: prodErr } = await client
-        .from('products')
-        .upsert(formattedProducts, { onConflict: 'product_id' });
-      if (prodErr) throw new Error(`Products sync failed: ${prodErr.message}`);
-      syncedCount += formattedProducts.length;
+      const prodErr = await upsertInBatches('products', formattedProducts, 'product_id');
+      if (prodErr) {
+        errors.products = prodErr.message;
+      } else {
+        syncedCount += formattedProducts.length;
+      }
+    } catch (err: any) {
+      errors.products = err?.message || 'Products sync failed';
     }
+  }
 
-    // 2. Customers
-    if (data.customers.length > 0) {
+  // 2. Customers
+  if (data.customers.length > 0) {
+    try {
       const formattedCustomers = data.customers.map((c) => ({
         customer_id: c.customerId,
         name: c.name,
@@ -366,15 +428,20 @@ export async function pushAllLocalDataToSupabase(data: {
         expected_payment_date: c.expectedPaymentDate || null,
       }));
 
-      const { error: custErr } = await client
-        .from('customers')
-        .upsert(formattedCustomers, { onConflict: 'customer_id' });
-      if (custErr) throw new Error(`Customers sync failed: ${custErr.message}`);
-      syncedCount += formattedCustomers.length;
+      const custErr = await upsertInBatches('customers', formattedCustomers, 'customer_id');
+      if (custErr) {
+        errors.customers = custErr.message;
+      } else {
+        syncedCount += formattedCustomers.length;
+      }
+    } catch (err: any) {
+      errors.customers = err?.message || 'Customers sync failed';
     }
+  }
 
-    // 3. Suppliers
-    if (data.suppliers.length > 0) {
+  // 3. Suppliers
+  if (data.suppliers.length > 0) {
+    try {
       const formattedSuppliers = data.suppliers.map((s) => ({
         supplier_id: s.supplierId,
         name: s.name,
@@ -388,15 +455,20 @@ export async function pushAllLocalDataToSupabase(data: {
         notes: s.notes || null,
       }));
 
-      const { error: supErr } = await client
-        .from('suppliers')
-        .upsert(formattedSuppliers, { onConflict: 'supplier_id' });
-      if (supErr) throw new Error(`Suppliers sync failed: ${supErr.message}`);
-      syncedCount += formattedSuppliers.length;
+      const supErr = await upsertInBatches('suppliers', formattedSuppliers, 'supplier_id');
+      if (supErr) {
+        errors.suppliers = supErr.message;
+      } else {
+        syncedCount += formattedSuppliers.length;
+      }
+    } catch (err: any) {
+      errors.suppliers = err?.message || 'Suppliers sync failed';
     }
+  }
 
-    // 4. Invoices
-    if (data.invoices.length > 0) {
+  // 4. Invoices
+  if (data.invoices.length > 0) {
+    try {
       const formattedInvoices = data.invoices.map((inv) => ({
         invoice_id: inv.invoiceId,
         invoice_number: inv.invoiceNumber,
@@ -428,15 +500,20 @@ export async function pushAllLocalDataToSupabase(data: {
         notes: inv.notes || null,
       }));
 
-      const { error: invErr } = await client
-        .from('invoices')
-        .upsert(formattedInvoices, { onConflict: 'invoice_id' });
-      if (invErr) throw new Error(`Invoices sync failed: ${invErr.message}`);
-      syncedCount += formattedInvoices.length;
+      const invErr = await upsertInBatches('invoices', formattedInvoices, 'invoice_id');
+      if (invErr) {
+        errors.invoices = invErr.message;
+      } else {
+        syncedCount += formattedInvoices.length;
+      }
+    } catch (err: any) {
+      errors.invoices = err?.message || 'Invoices sync failed';
     }
+  }
 
-    // 5. Stock Transactions
-    if (data.stockTransactions.length > 0) {
+  // 5. Stock Transactions
+  if (data.stockTransactions.length > 0) {
+    try {
       const formattedStock = data.stockTransactions.map((st) => ({
         transaction_id: st.transactionId,
         product_id: st.productId,
@@ -453,32 +530,81 @@ export async function pushAllLocalDataToSupabase(data: {
         date_time: st.dateTime,
       }));
 
-      const { error: stockErr } = await client
-        .from('stock_transactions')
-        .upsert(formattedStock, { onConflict: 'transaction_id' });
-      if (stockErr) throw new Error(`Stock transactions sync failed: ${stockErr.message}`);
-      syncedCount += formattedStock.length;
+      const stockErr = await upsertInBatches('stock_transactions', formattedStock, 'transaction_id');
+      if (stockErr) {
+        errors.stock_transactions = stockErr.message;
+      } else {
+        syncedCount += formattedStock.length;
+      }
+    } catch (err: any) {
+      errors.stock_transactions = err?.message || 'Stock transactions sync failed';
     }
+  }
 
-    // 6. Shop Settings
-    const { error: setErr } = await client.from('shop_settings').upsert({
-      id: 'current',
-      settings: data.settings,
-      updated_at: new Date().toISOString(),
-    });
-    if (setErr) throw new Error(`Settings sync failed: ${setErr.message}`);
+  // 6. Supplier Transactions
+  if (data.supplierTransactions && data.supplierTransactions.length > 0) {
+    try {
+      const formattedSupplierTxs = data.supplierTransactions.map((stx) => ({
+        id: stx.id,
+        supplier_id: stx.supplierId,
+        date: stx.date,
+        type: stx.type,
+        amount: stx.amount,
+        payment_mode: stx.paymentMode || null,
+        reference_no: stx.referenceNo || null,
+        notes: stx.notes || null,
+        balance_after: stx.balanceAfter,
+      }));
 
-    const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const supTxErr = await upsertInBatches('supplier_transactions', formattedSupplierTxs, 'id');
+      if (supTxErr) {
+        errors.supplier_transactions = supTxErr.message;
+      } else {
+        syncedCount += formattedSupplierTxs.length;
+      }
+    } catch (err: any) {
+      errors.supplier_transactions = err?.message || 'Supplier transactions sync failed';
+    }
+  }
+
+  // 7. Shop Settings (only push when provided)
+  if (data.settings) {
+    try {
+      const { error: setErr } = await client.from('shop_settings').upsert(
+        {
+          id: 'current',
+          settings: data.settings,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
+      if (setErr) {
+        errors.shop_settings = setErr.message;
+      }
+    } catch (err: any) {
+      errors.shop_settings = err?.message || 'Shop settings sync failed';
+    }
+  }
+
+  const errorEntries = Object.entries(errors);
+  const success = errorEntries.length === 0;
+  const combinedError = success
+    ? undefined
+    : errorEntries.map(([table, msg]) => `${table}: ${msg}`).join('; ');
+
+  if (success) {
+    const nowStr = formatNowTime();
     saveSupabaseConfig({
-      url: getSupabaseConfig().url,
-      anonKey: getSupabaseConfig().anonKey,
+      url: config.url,
+      anonKey: config.anonKey,
       lastSynced: nowStr,
     });
-
-    return { success: true, count: syncedCount };
-  } catch (err: any) {
-    return { success: false, count: 0, error: err?.message || 'Supabase sync failed' };
+    setSyncStatus({ state: 'ok', lastSynced: nowStr, message: undefined });
+  } else {
+    setSyncStatus({ state: 'error', message: combinedError });
   }
+
+  return { success, count: syncedCount, errors, error: combinedError };
 }
 
 // Helper: Pull data from Supabase into memory
@@ -490,29 +616,103 @@ export async function pullDataFromSupabase(): Promise<{
     customers: Customer[];
     suppliers: Supplier[];
     stockTransactions: StockTransaction[];
+    supplierTransactions: SupplierTransaction[];
     settings?: ShopSettings;
   };
   error?: string;
 }> {
-  const client = getSupabaseClient();
-  if (!client) {
-    return { success: false, error: 'Supabase is not configured' };
+  const config = getSupabaseConfig();
+  if (!config.isConfigured) {
+    const msg = 'Supabase is not configured.';
+    setSyncStatus({ state: 'not_configured', message: msg });
+    return { success: false, error: msg };
   }
 
+  const client = getSupabaseClient();
+  if (!client) {
+    const msg = 'Failed to initialize Supabase client.';
+    setSyncStatus({ state: 'error', message: msg });
+    return { success: false, error: msg };
+  }
+
+  setSyncStatus({ state: 'syncing', message: undefined });
+
   try {
-    const [prodRes, invRes, custRes, supRes, stockRes, setRes] = await Promise.all([
-      client.from('products').select('*').order('created_at', { ascending: true }),
-      client.from('invoices').select('*').order('created_at', { ascending: false }),
-      client.from('customers').select('*').order('created_at', { ascending: true }),
-      client.from('suppliers').select('*').order('created_at', { ascending: true }),
-      client.from('stock_transactions').select('*').order('created_at', { ascending: false }).limit(200),
-      client.from('shop_settings').select('*').eq('id', 'current').maybeSingle(),
+    const PAGE_SIZE = 1000;
+
+    const fetchTable = async (
+      table: string,
+      orderCol = 'created_at',
+      ascending = true,
+      limit?: number
+    ): Promise<{ data: any[]; error: any }> => {
+      try {
+        const allRows: any[] = [];
+        let from = 0;
+
+        while (true) {
+          const remaining = limit !== undefined ? limit - allRows.length : PAGE_SIZE;
+          if (remaining <= 0) break;
+
+          const currentBatchSize = Math.min(PAGE_SIZE, remaining);
+          const to = from + currentBatchSize - 1;
+
+          const res = await client
+            .from(table)
+            .select('*')
+            .order(orderCol, { ascending })
+            .range(from, to);
+
+          if (res.error) {
+            return { data: allRows, error: res.error };
+          }
+
+          const batch = res.data || [];
+          allRows.push(...batch);
+
+          if (batch.length < currentBatchSize) {
+            break;
+          }
+
+          from += currentBatchSize;
+        }
+
+        return { data: allRows, error: null };
+      } catch (err) {
+        return { data: [], error: err };
+      }
+    };
+
+    const [prodRes, invRes, custRes, supRes, stockRes, supTxRes, setRes] = await Promise.all([
+      fetchTable('products', 'created_at', true),
+      fetchTable('invoices', 'created_at', false),
+      fetchTable('customers', 'created_at', true),
+      fetchTable('suppliers', 'created_at', true),
+      fetchTable('stock_transactions', 'created_at', false, 200),
+      fetchTable('supplier_transactions', 'created_at', false),
+      (async () => {
+        try {
+          return await client.from('shop_settings').select('*').eq('id', 'current').maybeSingle();
+        } catch {
+          return { data: null, error: null };
+        }
+      })(),
     ]);
 
-    if (prodRes.error) throw new Error(`Fetch products failed: ${prodRes.error.message}`);
-    if (invRes.error) throw new Error(`Fetch invoices failed: ${invRes.error.message}`);
-    if (custRes.error) throw new Error(`Fetch customers failed: ${custRes.error.message}`);
-    if (supRes.error) throw new Error(`Fetch suppliers failed: ${supRes.error.message}`);
+    const tableErrors: string[] = [];
+    if (prodRes.error) tableErrors.push(`products: ${prodRes.error.message || String(prodRes.error)}`);
+    if (invRes.error) tableErrors.push(`invoices: ${invRes.error.message || String(invRes.error)}`);
+    if (custRes.error) tableErrors.push(`customers: ${custRes.error.message || String(custRes.error)}`);
+    if (supRes.error) tableErrors.push(`suppliers: ${supRes.error.message || String(supRes.error)}`);
+    if (stockRes.error) tableErrors.push(`stock_transactions: ${stockRes.error.message || String(stockRes.error)}`);
+    if (supTxRes.error) tableErrors.push(`supplier_transactions: ${supTxRes.error.message || String(supTxRes.error)}`);
+    if (setRes.error) tableErrors.push(`shop_settings: ${setRes.error.message || String(setRes.error)}`);
+
+    if (tableErrors.length > 0) {
+      const errorMsg = tableErrors.join('; ');
+      setSyncStatus({ state: 'error', message: errorMsg });
+      return { success: false, error: errorMsg };
+    }
 
     const products: Product[] = (prodRes.data || []).map((p: any) => ({
       productId: p.product_id,
@@ -606,17 +806,30 @@ export async function pullDataFromSupabase(): Promise<{
       dateTime: st.date_time,
     }));
 
+    const supplierTransactions: SupplierTransaction[] = (supTxRes.data || []).map((stx: any) => ({
+      id: stx.id,
+      supplierId: stx.supplier_id,
+      date: stx.date,
+      type: stx.type,
+      amount: Number(stx.amount) || 0,
+      paymentMode: stx.payment_mode || undefined,
+      referenceNo: stx.reference_no || undefined,
+      notes: stx.notes || undefined,
+      balanceAfter: Number(stx.balance_after) || 0,
+    }));
+
     let settings: ShopSettings | undefined = undefined;
-    if (setRes.data && setRes.data.settings) {
-      settings = setRes.data.settings;
+    if (setRes.data && (setRes.data as any).settings) {
+      settings = (setRes.data as any).settings;
     }
 
-    const nowStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const nowStr = formatNowTime();
     saveSupabaseConfig({
-      url: getSupabaseConfig().url,
-      anonKey: getSupabaseConfig().anonKey,
+      url: config.url,
+      anonKey: config.anonKey,
       lastSynced: nowStr,
     });
+    setSyncStatus({ state: 'ok', lastSynced: nowStr, message: undefined });
 
     return {
       success: true,
@@ -626,76 +839,128 @@ export async function pullDataFromSupabase(): Promise<{
         customers,
         suppliers,
         stockTransactions,
+        supplierTransactions,
         settings,
       },
     };
   } catch (err: any) {
-    return { success: false, error: err?.message || 'Failed to pull Supabase data' };
+    const errorMsg = err?.message || 'Failed to pull Supabase data';
+    setSyncStatus({ state: 'error', message: errorMsg });
+    return { success: false, error: errorMsg };
+  }
+}
+
+async function runSyncOperation(
+  op: (client: SupabaseClient) => Promise<{ error: { message: string } | null }>,
+  fallbackErrMsg: string
+): Promise<{ success: boolean; error?: string }> {
+  const config = getSupabaseConfig();
+  if (!config.isConfigured) {
+    const msg = 'Supabase database is not configured.';
+    setSyncStatus({ state: 'not_configured', message: msg });
+    return { success: false, error: msg };
+  }
+  const client = getSupabaseClient();
+  if (!client) {
+    const msg = 'Failed to initialize Supabase client.';
+    setSyncStatus({ state: 'error', message: msg });
+    return { success: false, error: msg };
+  }
+
+  setSyncStatus({ state: 'syncing', message: undefined });
+
+  try {
+    const { error } = await op(client);
+    if (error) {
+      console.error('Supabase sync database error:', error.message);
+      setSyncStatus({ state: 'error', message: error.message });
+      return { success: false, error: error.message };
+    }
+    const nowStr = formatNowTime();
+    setSyncStatus({ state: 'ok', lastSynced: nowStr, message: undefined });
+    return { success: true };
+  } catch (err: any) {
+    const msg = err?.message || fallbackErrMsg;
+    console.warn('Real-time Supabase sync exception:', err);
+    setSyncStatus({ state: 'error', message: msg });
+    return { success: false, error: msg };
   }
 }
 
 // Real-time Single Record Sync helpers (background, silent fallback)
 export async function syncSingleInvoiceToSupabase(inv: Invoice): Promise<{ success: boolean; error?: string }> {
-  const config = getSupabaseConfig();
-  if (!config.isConfigured) {
-    return { success: false, error: 'Supabase database is not configured.' };
-  }
-  const client = getSupabaseClient();
-  if (!client) {
-    return { success: false, error: 'Failed to initialize Supabase client.' };
-  }
-
-  try {
-    const { error } = await client.from('invoices').upsert({
-      invoice_id: inv.invoiceId,
-      invoice_number: inv.invoiceNumber,
-      date_time: inv.dateTime,
-      customer_name: inv.customerName || null,
-      customer_phone: inv.customerPhone || null,
-      customer_id: inv.customerId || null,
-      customer_address: inv.customerAddress || null,
-      customer_gstin: inv.customerGstin || null,
-      customer_category: inv.customerCategory || 'walk-in',
-      subtotal: inv.subtotal,
-      discount_amount: inv.discountAmount || 0,
-      discount_percent: inv.discountPercent || 0,
-      discount_type: inv.discountType || 'amount',
-      gst_amount: inv.gstAmount,
-      cgst_amount: inv.cgstAmount || 0,
-      sgst_amount: inv.sgstAmount || 0,
-      grand_total: inv.grandTotal,
-      payment_method: inv.paymentMethod,
-      items: inv.items,
-      gst_applied: inv.gstApplied,
-      status: inv.status,
-      credit_paid: inv.creditPaid || false,
-      credit_paid_date: inv.creditPaidDate || null,
-      payment_due_date: inv.paymentDueDate || null,
-      created_by: inv.createdBy || 'admin',
-      printer_type: inv.printerType || 'ink',
-      template_type: inv.templateType || 'a4',
-      notes: inv.notes || null,
-    });
-
-    if (error) {
-      console.error('Supabase invoice sync database error:', error.message);
-      return { success: false, error: error.message };
-    }
-    return { success: true };
-  } catch (err: any) {
-    console.warn('Real-time Supabase invoice sync exception:', err);
-    return { success: false, error: err?.message || 'Database connection error' };
-  }
+  return runSyncOperation(
+    async (client) =>
+      client.from('invoices').upsert(
+        {
+          invoice_id: inv.invoiceId,
+          invoice_number: inv.invoiceNumber,
+          date_time: inv.dateTime,
+          customer_name: inv.customerName || null,
+          customer_phone: inv.customerPhone || null,
+          customer_id: inv.customerId || null,
+          customer_address: inv.customerAddress || null,
+          customer_gstin: inv.customerGstin || null,
+          customer_category: inv.customerCategory || 'walk-in',
+          subtotal: inv.subtotal,
+          discount_amount: inv.discountAmount || 0,
+          discount_percent: inv.discountPercent || 0,
+          discount_type: inv.discountType || 'amount',
+          gst_amount: inv.gstAmount,
+          cgst_amount: inv.cgstAmount || 0,
+          sgst_amount: inv.sgstAmount || 0,
+          grand_total: inv.grandTotal,
+          payment_method: inv.paymentMethod,
+          items: inv.items,
+          gst_applied: inv.gstApplied,
+          status: inv.status,
+          credit_paid: inv.creditPaid || false,
+          credit_paid_date: inv.creditPaidDate || null,
+          payment_due_date: inv.paymentDueDate || null,
+          created_by: inv.createdBy || 'admin',
+          printer_type: inv.printerType || 'ink',
+          template_type: inv.templateType || 'a4',
+          notes: inv.notes || null,
+        },
+        { onConflict: 'invoice_id' }
+      ),
+    'Database connection error'
+  );
 }
 
-export async function syncSingleProductToSupabase(p: Product): Promise<void> {
-  const config = getSupabaseConfig();
-  if (!config.isConfigured || !config.autoSync) return;
-  const client = getSupabaseClient();
-  if (!client) return;
+export async function syncSingleProductToSupabase(p: Product): Promise<{ success: boolean; error?: string }> {
+  return runSyncOperation(
+    async (client) =>
+      client.from('products').upsert(
+        {
+          product_id: p.productId,
+          name: p.name,
+          category: p.category,
+          sku_code: p.skuCode || null,
+          hsn_code: p.hsnCode || null,
+          selling_price: p.sellingPrice,
+          purchase_price: p.purchasePrice,
+          gst_rate: p.gstRate,
+          stock_qty: p.stockQty,
+          minimum_stock: p.minimumStock,
+          unit: p.unit,
+          supplier_id: p.supplierId || null,
+          supplier_name: p.supplierName || null,
+          active_status: p.activeStatus !== false,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'product_id' }
+      ),
+    'Database connection error'
+  );
+}
 
-  try {
-    const { error } = await client.from('products').upsert({
+export async function syncBulkProductsToSupabase(
+  products: Product[]
+): Promise<{ success: boolean; error?: string }> {
+  if (!products || products.length === 0) return { success: true };
+  return runSyncOperation(async (client) => {
+    const formatted = products.map((p) => ({
       product_id: p.productId,
       name: p.name,
       category: p.category,
@@ -711,133 +976,164 @@ export async function syncSingleProductToSupabase(p: Product): Promise<void> {
       supplier_name: p.supplierName || null,
       active_status: p.activeStatus !== false,
       updated_at: new Date().toISOString(),
-    });
-    if (error) {
-      console.error('Real-time Supabase product sync database error:', error.message, error.details, error.hint);
+    }));
+
+    const batchSize = 100;
+    for (let i = 0; i < formatted.length; i += batchSize) {
+      const batch = formatted.slice(i, i + batchSize);
+      const { error } = await client
+        .from('products')
+        .upsert(batch, { onConflict: 'product_id' });
+      if (error) return { error };
     }
-  } catch (err) {
-    console.warn('Real-time Supabase product sync exception:', err);
-  }
+    return { error: null };
+  }, 'Database connection error');
 }
 
-export async function deleteSingleProductFromSupabase(productId: string): Promise<void> {
-  const config = getSupabaseConfig();
-  if (!config.isConfigured) return;
-  const client = getSupabaseClient();
-  if (!client) return;
+export async function syncBulkStockTransactionsToSupabase(
+  txs: StockTransaction[]
+): Promise<{ success: boolean; error?: string }> {
+  if (!txs || txs.length === 0) return { success: true };
+  return runSyncOperation(async (client) => {
+    const formatted = txs.map((st) => ({
+      transaction_id: st.transactionId,
+      product_id: st.productId,
+      product_name: st.productName,
+      type: st.type,
+      quantity: st.quantity,
+      previous_stock: st.previousStock,
+      new_stock: st.newStock,
+      reason: st.reason || null,
+      supplier_id: st.supplierId || null,
+      supplier_name: st.supplierName || null,
+      reference_id: st.referenceId || null,
+      notes: st.notes || null,
+      date_time: st.dateTime,
+    }));
 
-  try {
-    await client.from('products').delete().eq('product_id', productId);
-  } catch (err) {
-    console.warn('Real-time Supabase product delete error:', err);
-  }
+    const batchSize = 100;
+    for (let i = 0; i < formatted.length; i += batchSize) {
+      const batch = formatted.slice(i, i + batchSize);
+      const { error } = await client
+        .from('stock_transactions')
+        .upsert(batch, { onConflict: 'transaction_id' });
+      if (error) return { error };
+    }
+    return { error: null };
+  }, 'Database connection error');
 }
 
-export async function deleteSingleInvoiceFromSupabase(invoiceId: string): Promise<void> {
-  const config = getSupabaseConfig();
-  if (!config.isConfigured) return;
-  const client = getSupabaseClient();
-  if (!client) return;
-
-  try {
-    await client.from('invoices').delete().eq('invoice_id', invoiceId);
-  } catch (err) {
-    console.warn('Real-time Supabase invoice delete error:', err);
-  }
+export async function deleteSingleProductFromSupabase(productId: string): Promise<{ success: boolean; error?: string }> {
+  return runSyncOperation(
+    async (client) => client.from('products').delete().eq('product_id', productId),
+    'Database connection error'
+  );
 }
 
-export async function syncSingleCustomerToSupabase(c: Customer): Promise<void> {
-  const config = getSupabaseConfig();
-  if (!config.isConfigured || !config.autoSync) return;
-  const client = getSupabaseClient();
-  if (!client) return;
-
-  try {
-    await client.from('customers').upsert({
-      customer_id: c.customerId,
-      name: c.name,
-      phone: c.phone,
-      email: c.email || null,
-      address: c.address || null,
-      site_address: c.siteAddress || null,
-      gstin: c.gstin || null,
-      customer_type: c.customerType || 'walk-in',
-      credit_balance: c.creditBalance || 0,
-      total_spent: c.totalSpent || 0,
-      last_purchase_date: c.lastPurchaseDate || null,
-      expected_payment_date: c.expectedPaymentDate || null,
-      updated_at: new Date().toISOString(),
-    });
-  } catch (err) {
-    console.warn('Real-time Supabase customer sync error:', err);
-  }
+export async function deleteSingleInvoiceFromSupabase(invoiceId: string): Promise<{ success: boolean; error?: string }> {
+  return runSyncOperation(
+    async (client) => client.from('invoices').delete().eq('invoice_id', invoiceId),
+    'Database connection error'
+  );
 }
 
-export async function syncSingleSupplierToSupabase(s: Supplier): Promise<void> {
-  const config = getSupabaseConfig();
-  if (!config.isConfigured || !config.autoSync) return;
-  const client = getSupabaseClient();
-  if (!client) return;
-
-  try {
-    await client.from('suppliers').upsert({
-      supplier_id: s.supplierId,
-      name: s.name,
-      company_name: s.companyName,
-      phone: s.phone,
-      email: s.email || null,
-      address: s.address || null,
-      gstin: s.gstin || null,
-      balance: s.balance || 0,
-      active_status: s.activeStatus !== false,
-      notes: s.notes || null,
-      updated_at: new Date().toISOString(),
-    });
-  } catch (err) {
-    console.warn('Real-time Supabase supplier sync error:', err);
-  }
+export async function syncSingleCustomerToSupabase(c: Customer): Promise<{ success: boolean; error?: string }> {
+  return runSyncOperation(
+    async (client) =>
+      client.from('customers').upsert(
+        {
+          customer_id: c.customerId,
+          name: c.name,
+          phone: c.phone,
+          email: c.email || null,
+          address: c.address || null,
+          site_address: c.siteAddress || null,
+          gstin: c.gstin || null,
+          customer_type: c.customerType || 'walk-in',
+          credit_balance: c.creditBalance || 0,
+          total_spent: c.totalSpent || 0,
+          last_purchase_date: c.lastPurchaseDate || null,
+          expected_payment_date: c.expectedPaymentDate || null,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'customer_id' }
+      ),
+    'Database connection error'
+  );
 }
 
-export async function deleteSingleCustomerFromSupabase(customerId: string): Promise<void> {
-  const config = getSupabaseConfig();
-  if (!config.isConfigured) return;
-  const client = getSupabaseClient();
-  if (!client) return;
-
-  try {
-    await client.from('customers').delete().eq('customer_id', customerId);
-  } catch (err) {
-    console.warn('Real-time Supabase customer delete error:', err);
-  }
+export async function syncSingleSupplierToSupabase(s: Supplier): Promise<{ success: boolean; error?: string }> {
+  return runSyncOperation(
+    async (client) =>
+      client.from('suppliers').upsert(
+        {
+          supplier_id: s.supplierId,
+          name: s.name,
+          company_name: s.companyName,
+          phone: s.phone,
+          email: s.email || null,
+          address: s.address || null,
+          gstin: s.gstin || null,
+          balance: s.balance || 0,
+          active_status: s.activeStatus !== false,
+          notes: s.notes || null,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'supplier_id' }
+      ),
+    'Database connection error'
+  );
 }
 
-export async function deleteSingleSupplierFromSupabase(supplierId: string): Promise<void> {
-  const config = getSupabaseConfig();
-  if (!config.isConfigured) return;
-  const client = getSupabaseClient();
-  if (!client) return;
-
-  try {
-    await client.from('suppliers').delete().eq('supplier_id', supplierId);
-  } catch (err) {
-    console.warn('Real-time Supabase supplier delete error:', err);
-  }
+export async function syncSingleSupplierTransactionToSupabase(
+  tx: SupplierTransaction
+): Promise<{ success: boolean; error?: string }> {
+  return runSyncOperation(
+    async (client) =>
+      client.from('supplier_transactions').upsert(
+        {
+          id: tx.id,
+          supplier_id: tx.supplierId,
+          date: tx.date,
+          type: tx.type,
+          amount: tx.amount,
+          payment_mode: tx.paymentMode || null,
+          reference_no: tx.referenceNo || null,
+          notes: tx.notes || null,
+          balance_after: tx.balanceAfter,
+        },
+        { onConflict: 'id' }
+      ),
+    'Database connection error'
+  );
 }
 
-export async function syncShopSettingsToSupabase(settings: ShopSettings): Promise<void> {
-  const config = getSupabaseConfig();
-  if (!config.isConfigured || !config.autoSync) return;
-  const client = getSupabaseClient();
-  if (!client) return;
+export async function deleteSingleCustomerFromSupabase(customerId: string): Promise<{ success: boolean; error?: string }> {
+  return runSyncOperation(
+    async (client) => client.from('customers').delete().eq('customer_id', customerId),
+    'Database connection error'
+  );
+}
 
-  try {
-    await client.from('shop_settings').upsert({
-      id: 'current',
-      settings,
-      updated_at: new Date().toISOString(),
-    });
-  } catch (err) {
-    console.warn('Real-time Supabase shop settings sync error:', err);
-  }
+export async function deleteSingleSupplierFromSupabase(supplierId: string): Promise<{ success: boolean; error?: string }> {
+  return runSyncOperation(
+    async (client) => client.from('suppliers').delete().eq('supplier_id', supplierId),
+    'Database connection error'
+  );
+}
+
+export async function syncShopSettingsToSupabase(settings: ShopSettings): Promise<{ success: boolean; error?: string }> {
+  return runSyncOperation(
+    async (client) =>
+      client.from('shop_settings').upsert(
+        {
+          id: 'current',
+          settings,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      ),
+    'Database connection error'
+  );
 }
 

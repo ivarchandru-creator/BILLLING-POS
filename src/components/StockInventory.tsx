@@ -47,8 +47,8 @@ interface StockInventoryProps {
   settings: ShopSettings;
   categories?: string[];
   initialStockFilter?: 'all' | 'low';
-  onSaveProduct: (product: Product) => void;
-  onDeleteProduct?: (productId: string) => void;
+  onSaveProduct: (product: Product) => Promise<boolean | void> | void;
+  onDeleteProduct?: (productId: string) => Promise<boolean | void> | void;
   onUpdateStock: (
     productId: string,
     quantityChange: number,
@@ -56,14 +56,14 @@ interface StockInventoryProps {
     reason?: string,
     supplierId?: string,
     referenceId?: string
-  ) => void;
+  ) => Promise<boolean | void> | void;
   onBulkImportProducts?: (
     importedProducts: Product[],
     options: {
       updateExisting: boolean;
       stockMode: 'set' | 'add';
     }
-  ) => void;
+  ) => Promise<boolean | void> | void;
   onAddCategory?: (category: string) => void;
   onRenameCategory?: (oldName: string, newName: string) => void;
   onDeleteCategory?: (category: string, targetCategory?: string) => void;
@@ -263,7 +263,7 @@ export const StockInventory: React.FC<StockInventoryProps> = ({
     setIsAddProductOpen(true);
   };
 
-  const handleSaveProductForm = (e: React.FormEvent) => {
+  const handleSaveProductForm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formName.trim()) return;
 
@@ -284,16 +284,18 @@ export const StockInventory: React.FC<StockInventoryProps> = ({
       hsnCode: formHsn.trim() || undefined,
     };
 
-    onSaveProduct(newProduct);
-    setIsAddProductOpen(false);
+    const res = await onSaveProduct(newProduct);
+    if (res !== false) {
+      setIsAddProductOpen(false);
+    }
   };
 
-  const handleConfirmStockAction = () => {
+  const handleConfirmStockAction = async () => {
     if (!stockActionModal) return;
     const qty = Math.abs(Number(stockActionQty) || 0);
     if (isNaN(qty) || !isFinite(qty) || qty === 0) return;
 
-    onUpdateStock(
+    const res = await onUpdateStock(
       stockActionModal.product.productId,
       qty,
       stockActionModal.type,
@@ -302,7 +304,9 @@ export const StockInventory: React.FC<StockInventoryProps> = ({
       stockActionRef || undefined
     );
 
-    setStockActionModal(null);
+    if (res !== false) {
+      setStockActionModal(null);
+    }
   };
 
   const filteredProducts = useMemo(() => {
@@ -2102,11 +2106,15 @@ export const StockInventory: React.FC<StockInventoryProps> = ({
         onClose={() => setIsCsvModalOpen(false)}
         suppliers={suppliers}
         existingProducts={products}
-        onImportProducts={(items, options) => {
+        onImportProducts={async (items, options) => {
           if (onBulkImportProducts) {
-            onBulkImportProducts(items, options);
+            const res = await onBulkImportProducts(items, options);
+            if (res === false) return;
           } else {
-            items.forEach(onSaveProduct);
+            for (const item of items) {
+              const res = await onSaveProduct(item);
+              if (res === false) return;
+            }
           }
           // Reset filters so the user immediately sees all updated and newly added products
           setSearchQuery('');
@@ -2116,9 +2124,9 @@ export const StockInventory: React.FC<StockInventoryProps> = ({
           setActiveView('products');
 
           setImportNotice(
-            `Successfully processed ${items.length} products (${
+            `Successfully saved ${items.length} products to database (${
               options.updateExisting ? 'updated matches & added new items' : 'added as new items'
-            }). All products are now up to date in inventory.`
+            }). All products are now synchronized with database.`
           );
           setTimeout(() => setImportNotice(null), 6000);
         }}
@@ -2470,9 +2478,10 @@ export const StockInventory: React.FC<StockInventoryProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   if (onDeleteProduct) {
-                    onDeleteProduct(deleteConfirmProduct.productId);
+                    const res = await onDeleteProduct(deleteConfirmProduct.productId);
+                    if (res === false) return;
                   }
                   setDeleteConfirmProduct(null);
                 }}
